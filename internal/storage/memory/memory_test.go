@@ -13,7 +13,7 @@ import (
 )
 
 func TestMemoryStore_Conformance(t *testing.T) {
-	storetest.RunConformanceTests(t, func() queue.Store {
+	storetest.RunConformanceTests(t, func(t *testing.T) queue.Store {
 		return memory.New()
 	})
 }

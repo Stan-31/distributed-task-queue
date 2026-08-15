@@ -18,11 +18,11 @@ import (
 // every backend can fake its clock — those live in backend-specific test
 // files instead. Here, timing-sensitive behavior is proven with short real
 // delays.
-func RunConformanceTests(t *testing.T, newStore func() queue.Store) {
+func RunConformanceTests(t *testing.T, newStore func(t *testing.T) queue.Store) {
 	t.Helper()
 
 	t.Run("EnqueueThenClaim", func(t *testing.T) {
-		s := newStore()
+		s := newStore(t)
 		ctx := context.Background()
 		enqueued, err := s.Enqueue(ctx, []byte("payload"), queue.EnqueueOptions{})
 		if err != nil {
@@ -50,7 +50,7 @@ func RunConformanceTests(t *testing.T, newStore func() queue.Store) {
 	})
 
 	t.Run("ClaimOnEmptyQueue", func(t *testing.T) {
-		s := newStore()
+		s := newStore(t)
 		_, err := s.Claim(context.Background(), "", 5*time.Second)
 		if !errors.Is(err, queue.ErrNoTasksAvailable) {
 			t.Fatalf("err = %v, want ErrNoTasksAvailable", err)
@@ -58,7 +58,7 @@ func RunConformanceTests(t *testing.T, newStore func() queue.Store) {
 	})
 
 	t.Run("ClaimRespectsAvailableAt", func(t *testing.T) {
-		s := newStore()
+		s := newStore(t)
 		ctx := context.Background()
 		const delay = 80 * time.Millisecond
 		if _, err := s.Enqueue(ctx, []byte("payload"), queue.EnqueueOptions{Delay: delay}); err != nil {
@@ -74,7 +74,7 @@ func RunConformanceTests(t *testing.T, newStore func() queue.Store) {
 	})
 
 	t.Run("AckMarksCompleted", func(t *testing.T) {
-		s := newStore()
+		s := newStore(t)
 		ctx := context.Background()
 		if _, err := s.Enqueue(ctx, []byte("payload"), queue.EnqueueOptions{}); err != nil {
 			t.Fatalf("Enqueue: %v", err)
@@ -102,7 +102,7 @@ func RunConformanceTests(t *testing.T, newStore func() queue.Store) {
 	})
 
 	t.Run("AckWithWrongLeaseIsFenced", func(t *testing.T) {
-		s := newStore()
+		s := newStore(t)
 		ctx := context.Background()
 		if _, err := s.Enqueue(ctx, []byte("payload"), queue.EnqueueOptions{}); err != nil {
 			t.Fatalf("Enqueue: %v", err)
@@ -118,7 +118,7 @@ func RunConformanceTests(t *testing.T, newStore func() queue.Store) {
 	})
 
 	t.Run("DoubleAckFails", func(t *testing.T) {
-		s := newStore()
+		s := newStore(t)
 		ctx := context.Background()
 		if _, err := s.Enqueue(ctx, []byte("payload"), queue.EnqueueOptions{}); err != nil {
 			t.Fatalf("Enqueue: %v", err)
@@ -136,7 +136,7 @@ func RunConformanceTests(t *testing.T, newStore func() queue.Store) {
 	})
 
 	t.Run("ExtendPushesExpiryForward", func(t *testing.T) {
-		s := newStore()
+		s := newStore(t)
 		ctx := context.Background()
 		if _, err := s.Enqueue(ctx, []byte("payload"), queue.EnqueueOptions{}); err != nil {
 			t.Fatalf("Enqueue: %v", err)
@@ -161,7 +161,7 @@ func RunConformanceTests(t *testing.T, newStore func() queue.Store) {
 	})
 
 	t.Run("NackRequeuesWithBackoff", func(t *testing.T) {
-		s := newStore()
+		s := newStore(t)
 		ctx := context.Background()
 		if _, err := s.Enqueue(ctx, []byte("payload"), queue.EnqueueOptions{}); err != nil {
 			t.Fatalf("Enqueue: %v", err)
@@ -191,7 +191,7 @@ func RunConformanceTests(t *testing.T, newStore func() queue.Store) {
 	})
 
 	t.Run("ConcurrentClaimsNeverDoubleDeliver", func(t *testing.T) {
-		s := newStore()
+		s := newStore(t)
 		ctx := context.Background()
 		const numTasks = 20
 		const numClaimers = 50
@@ -234,7 +234,7 @@ func RunConformanceTests(t *testing.T, newStore func() queue.Store) {
 	})
 
 	t.Run("DuplicateActiveIdempotencyKeyRejected", func(t *testing.T) {
-		s := newStore()
+		s := newStore(t)
 		ctx := context.Background()
 		opts := queue.EnqueueOptions{IdempotencyKey: "order-123"}
 		if _, err := s.Enqueue(ctx, []byte("payload"), opts); err != nil {
