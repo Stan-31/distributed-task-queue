@@ -67,6 +67,13 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+// DB exposes the underlying connection so co-located features (like the
+// idempotency ledger) can share it instead of opening a second pool onto
+// the same file.
+func (s *Store) DB() *sql.DB {
+	return s.db
+}
+
 var _ queue.Store = (*Store)(nil)
 
 func normalizeQueue(name string) string {

@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Stan-31/distributed-task-queue/internal/idempotency"
 	"github.com/Stan-31/distributed-task-queue/internal/storage/sqlite"
 	"github.com/Stan-31/distributed-task-queue/pkg/queue"
 	"github.com/Stan-31/distributed-task-queue/pkg/worker"
@@ -40,6 +41,14 @@ func main() {
 	}
 	defer store.Close()
 
+	ledger, err := idempotency.NewLedger(context.Background(), store.DB())
+	if err != nil {
+		logger.Error("open idempotency ledger", "error", err)
+		os.Exit(1)
+	}
+	sideEffects := idempotency.NewSideEffects(store.DB())
+	workerID := fmt.Sprintf("worker-%d", os.Getpid())
+
 	var resultsFile *os.File
 	if *resultsPath != "" {
 		resultsFile, err = os.OpenFile(*resultsPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
@@ -53,13 +62,18 @@ func main() {
 
 	handler := func(ctx context.Context, task *queue.Task) error {
 		logger.Info("processing task", "task", task.ID, "attempt", task.AttemptCount)
-		if resultsFile == nil {
-			return nil
-		}
-		resultsMu.Lock()
-		_, err := fmt.Fprintf(resultsFile, "%d\n", task.ID)
-		resultsMu.Unlock()
-		return err
+		return idempotency.Guard(ctx, ledger, task.IdempotencyKey, int64(task.ID), string(task.LeaseID), func(ctx context.Context) ([]byte, error) {
+			if _, err := sideEffects.Apply(ctx, task.IdempotencyKey, int64(task.ID), task.Payload, workerID, string(task.LeaseID)); err != nil {
+				return nil, err
+			}
+			if resultsFile == nil {
+				return nil, nil
+			}
+			resultsMu.Lock()
+			_, err := fmt.Fprintf(resultsFile, "%d\n", task.ID)
+			resultsMu.Unlock()
+			return nil, err
+		})
 	}
 
 	w := worker.New(store, handler, worker.Config{
