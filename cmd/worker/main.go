@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Stan-31/distributed-task-queue/internal/chaoshook"
 	"github.com/Stan-31/distributed-task-queue/internal/idempotency"
 	"github.com/Stan-31/distributed-task-queue/internal/storage/sqlite"
 	"github.com/Stan-31/distributed-task-queue/pkg/queue"
@@ -26,6 +27,7 @@ func main() {
 	retryBaseDelay := flag.Duration("retry-base-delay", time.Second, "starting point for exponential retry backoff after a failed task")
 	retryMaxDelay := flag.Duration("retry-max-delay", 5*time.Minute, "cap on retry backoff delay, however many attempts a task has made")
 	resultsPath := flag.String("results", "", "optional: append the ID of each processed task here, one per line (used by integration tests)")
+	chaosSocket := flag.String("chaos-socket", "", "optional: path to a chaos-controller Unix socket; when set, this worker reports PostClaim/PostReserve/PostSideEffect/PostComplete/PostAck checkpoints and blocks for the controller's decision")
 	flag.Parse()
 
 	if *dbPath == "" {
@@ -49,6 +51,11 @@ func main() {
 	}
 	sideEffects := idempotency.NewSideEffects(store.DB())
 	workerID := fmt.Sprintf("worker-%d", os.Getpid())
+
+	var hook chaoshook.Hook = chaoshook.NoOp{}
+	if *chaosSocket != "" {
+		hook = chaoshook.NewSocketHook(*chaosSocket, *queueName)
+	}
 
 	var resultsFile *os.File
 	if *resultsPath != "" {
@@ -74,7 +81,7 @@ func main() {
 			_, err := fmt.Fprintf(resultsFile, "%d\n", task.ID)
 			resultsMu.Unlock()
 			return nil, err
-		})
+		}, idempotency.WithHook(hook))
 	}
 
 	w := worker.New(store, handler, worker.Config{
@@ -84,6 +91,7 @@ func main() {
 		PollInterval:      *pollInterval,
 		BaseRetryDelay:    *retryBaseDelay,
 		MaxRetryDelay:     *retryMaxDelay,
+		Hook:              hook,
 	}, logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

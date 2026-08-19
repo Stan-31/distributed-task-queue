@@ -1,0 +1,38 @@
+# The full chaos proof: `chaos` runs all 5 deterministic checkpoint
+# scenarios, the random pass, and the replay scenario against one shared
+# SQLite file; `verify` reads that file (and the events it logged) strictly
+# after `chaos` exits and proves no task was ever lost or double-executed.
+#
+#   docker compose up --build --abort-on-container-exit --exit-code-from verify
+#
+# Exit code 0 means every check passed.
+services:
+  chaos:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: >
+      /app/chaos-controller
+      -worker-bin /app/worker
+      -db /data/chaos.db
+      -events-log /data/events.jsonl
+      -mode all
+    volumes:
+      - chaos-data:/data
+
+  verify:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: >
+      /app/verify
+      -db /data/chaos.db
+      -events-log /data/events.jsonl
+    volumes:
+      - chaos-data:/data
+    depends_on:
+      chaos:
+        condition: service_completed_successfully
+
+volumes:
+  chaos-data:

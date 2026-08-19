@@ -24,11 +24,20 @@ can't be eliminated by bookkeeping alone.
 | 5 | Lease-timeout false positive: a slow-but-alive worker A loses its lease to worker B; both may attempt the side effect | The gap between "still working" and "no heartbeat within the visibility window" | Fencing token (`current_lease_id`) rejects A's stale ack; `UNIQUE(idempotency_key)` on the side-effect table guarantees only one insert wins regardless of which worker's ack arrives |
 | 6 | Clock skew between worker processes | Any lease-expiry decision made from a worker's local wall clock | All expiry timestamps are computed DB-side; a single SQLite file sidesteps skew by design |
 | 7 | SQLite write contention across processes | Concurrent writes from 2+ worker processes | WAL mode + `busy_timeout` + app-level retry-with-jitter; the Phase 7 benchmark is designed to surface this ceiling, not hide it |
-| 8 | Killed process leaves dangling state: lease only / lease+effect / lease+effect+ledger-complete | The three sub-cases of the hard window | The verifier reconstructs each case from `leases` / `side_effects` / `idempotency_ledger` and asserts exactly-once held in all three |
+| 8 | Killed process leaves dangling state: lease only / lease+effect / lease+effect+ledger-complete | The three sub-cases of the hard window | The verifier reconstructs each case from `tasks`, `idempotency_ledger`, `side_effects`, and `dead_letters` — cross-referenced against the chaos controller's own `events.jsonl` (`internal/chaos`), since two of the three sub-cases (a kill right after the side effect vs. right after the ledger completion write) leave *identical* final DB state and only the event log's checkpoint label tells them apart — and asserts exactly-once held in all three |
 
 Five instrumented checkpoints drive deterministic chaos coverage of these
 windows in Phase 6: `PostClaim`, `PostReserve`, `PostSideEffect` (the hard
-window), `PostComplete`, `PostAck`.
+window), `PostComplete`, `PostAck` — implemented in `internal/chaoshook`,
+threaded into production code via `pkg/worker.Config.Hook` and
+`internal/idempotency.Guard`'s `WithHook` option, both true no-ops unless a
+chaos-controller run explicitly wires one in. `internal/chaos` drives the
+real OS-process kills (`cmd/chaos-controller`); `internal/verify`
+(`cmd/verify`) is the reader described in row 8 above. There is no separate
+`leases` table (an earlier rough sketch mentioned one, but lease state has
+always lived inline on `tasks` since Phase 2) — the event log fills that
+role instead, and does it better: it records *which* checkpoint a kill
+targeted, not just that a lease changed.
 
 ## Phase 1 scope
 

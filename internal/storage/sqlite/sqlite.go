@@ -45,9 +45,21 @@ func Open(path string) (*Store, error) {
 	db.SetConnMaxLifetime(0)
 
 	for _, pragma := range []string{
+		// busy_timeout must be set first: it's the only one of these that's
+		// purely local to this connection (touches no file), so it's always
+		// safe to apply immediately — and doing so first gives every
+		// subsequent statement on this connection its retry budget,
+		// including journal_mode=WAL itself. That one *does* touch the
+		// file, and when several processes cold-open the same brand-new
+		// database within the same instant (as chaos scenarios spawning
+		// several workers at once now do), it can transiently hit
+		// SQLITE_BUSY ("database is locked"). With the old ordering that
+		// PRAGMA ran with no busy_timeout active yet, so it failed
+		// immediately instead of retrying — confirmed reproducible via
+		// test/chaos's 3-worker spawn.
+		"PRAGMA busy_timeout=5000",
 		"PRAGMA journal_mode=WAL",
 		"PRAGMA synchronous=NORMAL",
-		"PRAGMA busy_timeout=5000",
 		"PRAGMA foreign_keys=ON",
 	} {
 		if _, err := db.Exec(pragma); err != nil {

@@ -11,6 +11,8 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+
+	"github.com/Stan-31/distributed-task-queue/internal/chaoshook"
 )
 
 //go:embed schema.sql
@@ -118,14 +120,35 @@ func (l *Ledger) Lookup(ctx context.Context, idempotencyKey string) (completed b
 	return status == "completed", nil
 }
 
+// guardConfig holds Guard's optional settings. hook defaults to a no-op so
+// every existing caller that doesn't pass WithHook is unaffected.
+type guardConfig struct {
+	hook chaoshook.Hook
+}
+
+type GuardOption func(*guardConfig)
+
+// WithHook wires a chaos instrumentation hook into Guard, fired at
+// PostReserve, PostSideEffect, and PostComplete — the three checkpoints
+// that sit inside this function's reserve/execute/complete sequence.
+func WithHook(h chaoshook.Hook) GuardOption {
+	return func(c *guardConfig) { c.hook = h }
+}
+
 // Guard runs doEffect under the reserve/execute/complete sequence: doEffect
 // is skipped entirely if idempotencyKey was already completed by an earlier
 // attempt, and its completion is durably recorded before Guard returns.
-func Guard(ctx context.Context, ledger *Ledger, idempotencyKey string, taskID int64, leaseID string, doEffect func(ctx context.Context) ([]byte, error)) error {
+func Guard(ctx context.Context, ledger *Ledger, idempotencyKey string, taskID int64, leaseID string, doEffect func(ctx context.Context) ([]byte, error), opts ...GuardOption) error {
+	cfg := guardConfig{hook: chaoshook.NoOp{}}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+
 	alreadyCompleted, err := ledger.Reserve(ctx, idempotencyKey, taskID, leaseID)
 	if err != nil {
 		return err
 	}
+	cfg.hook.Fire(ctx, chaoshook.PostReserve, taskID, leaseID)
 	if alreadyCompleted {
 		return nil
 	}
@@ -133,5 +156,10 @@ func Guard(ctx context.Context, ledger *Ledger, idempotencyKey string, taskID in
 	if err != nil {
 		return err
 	}
-	return ledger.Complete(ctx, idempotencyKey, result)
+	cfg.hook.Fire(ctx, chaoshook.PostSideEffect, taskID, leaseID)
+	if err := ledger.Complete(ctx, idempotencyKey, result); err != nil {
+		return err
+	}
+	cfg.hook.Fire(ctx, chaoshook.PostComplete, taskID, leaseID)
+	return nil
 }

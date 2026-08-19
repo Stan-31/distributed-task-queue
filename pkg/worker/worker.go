@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Stan-31/distributed-task-queue/internal/chaoshook"
 	"github.com/Stan-31/distributed-task-queue/internal/dlq"
 	"github.com/Stan-31/distributed-task-queue/pkg/queue"
 )
@@ -28,6 +29,11 @@ type Config struct {
 	// attempt up to MaxRetryDelay, plus jitter.
 	BaseRetryDelay time.Duration
 	MaxRetryDelay  time.Duration
+
+	// Hook is consulted at PostClaim (right after a successful Claim) and
+	// PostAck (right after a successful Ack). Defaults to chaoshook.NoOp{}
+	// — nil is never dereferenced.
+	Hook chaoshook.Hook
 }
 
 func (c *Config) setDefaults() {
@@ -48,6 +54,9 @@ func (c *Config) setDefaults() {
 	}
 	if c.MaxRetryDelay <= 0 {
 		c.MaxRetryDelay = 5 * time.Minute
+	}
+	if c.Hook == nil {
+		c.Hook = chaoshook.NoOp{}
 	}
 }
 
@@ -91,6 +100,7 @@ func (w *Worker) pollLoop(ctx context.Context) {
 			w.log.Error("claim failed", "error", err)
 			w.sleep(ctx, w.cfg.PollInterval)
 		default:
+			w.cfg.Hook.Fire(ctx, chaoshook.PostClaim, int64(task.ID), string(task.LeaseID))
 			w.process(ctx, task)
 		}
 	}
@@ -120,7 +130,9 @@ func (w *Worker) process(ctx context.Context, task *queue.Task) {
 	}
 	if ackErr := w.store.Ack(ctx, task.ID, task.LeaseID); ackErr != nil {
 		w.log.Warn("ack failed", "task", task.ID, "error", ackErr)
+		return
 	}
+	w.cfg.Hook.Fire(ctx, chaoshook.PostAck, int64(task.ID), string(task.LeaseID))
 }
 
 // heartbeat extends the lease roughly three times per visibility window so
