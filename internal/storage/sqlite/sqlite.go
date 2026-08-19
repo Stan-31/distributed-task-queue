@@ -179,6 +179,30 @@ func (s *Store) Enqueue(ctx context.Context, payload []byte, opts queue.EnqueueO
 
 func (s *Store) Claim(ctx context.Context, queueName string, visibilityTimeout time.Duration) (*queue.Task, error) {
 	queueName = normalizeQueue(queueName)
+	// Loop rather than pick-once: a candidate that already exhausted its
+	// max_attempts is killed (not leased) and excluded from the next pass,
+	// so a poison pill at the front of the priority order doesn't block a
+	// good task behind it from being delivered in this same Claim call.
+	for {
+		t, err := s.claimOnce(ctx, queueName, visibilityTimeout)
+		if err != nil {
+			return nil, err
+		}
+		if t.Status == queue.StatusDead {
+			continue
+		}
+		return t, nil
+	}
+}
+
+// claimOnce leases the single best claimable candidate, unless it's already
+// exhausted its max_attempts — in which case, rather than handing it out
+// for a retry it isn't entitled to, this atomically kills it instead
+// (status='dead', a dead_letters row recorded) and returns that dead task
+// so the caller's loop can try again. attempt_count is incremented on every
+// Claim, not just explicit Nack, so this is also what catches a task that
+// keeps crashing its worker before Nack is ever called.
+func (s *Store) claimOnce(ctx context.Context, queueName string, visibilityTimeout time.Duration) (*queue.Task, error) {
 	now, err := s.nowMillis(ctx)
 	if err != nil {
 		return nil, err
@@ -186,10 +210,20 @@ func (s *Store) Claim(ctx context.Context, queueName string, visibilityTimeout t
 	leaseID := queue.NewID()
 	expiresAt := now + visibilityTimeout.Milliseconds()
 
-	row := s.db.QueryRowContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: claim: begin: %w", err)
+	}
+	defer tx.Rollback()
+
+	row := tx.QueryRowContext(ctx, `
 		UPDATE tasks
-		SET status='leased', current_lease_id=?, lease_expires_at=?,
-		    attempt_count=attempt_count+1, updated_at=?
+		SET
+			status = CASE WHEN attempt_count >= max_attempts THEN 'dead' ELSE 'leased' END,
+			current_lease_id = CASE WHEN attempt_count >= max_attempts THEN NULL ELSE ? END,
+			lease_expires_at = CASE WHEN attempt_count >= max_attempts THEN NULL ELSE ? END,
+			attempt_count = CASE WHEN attempt_count >= max_attempts THEN attempt_count ELSE attempt_count+1 END,
+			updated_at = ?
 		WHERE id = (
 			SELECT id FROM tasks
 			WHERE queue_name=?
@@ -207,6 +241,19 @@ func (s *Store) Claim(ctx context.Context, queueName string, visibilityTimeout t
 	}
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: claim: %w", err)
+	}
+
+	if t.Status == queue.StatusDead {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO dead_letters (original_task_id, queue_name, payload, idempotency_key, priority, attempt_count, max_attempts, last_error, died_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			int64(t.ID), t.Queue, t.Payload, t.IdempotencyKey, t.Priority, t.AttemptCount, t.MaxAttempts, t.LastError, now); err != nil {
+			return nil, fmt.Errorf("sqlite: claim: record dead letter: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("sqlite: claim: commit: %w", err)
 	}
 	return t, nil
 }

@@ -108,30 +108,49 @@ func (s *Store) Claim(ctx context.Context, queueName string, visibilityTimeout t
 	defer s.mu.Unlock()
 
 	now := s.now()
-	var candidate *queue.Task
-	for _, t := range s.tasks {
-		if t.Queue != queueName {
-			continue
+	// Loop rather than pick-once: a candidate that already exhausted its
+	// max_attempts is killed (not leased) and excluded from the next pass,
+	// so a poison pill at the front of the priority order doesn't block a
+	// good task behind it from being delivered in this same Claim call.
+	for {
+		var candidate *queue.Task
+		for _, t := range s.tasks {
+			if t.Queue != queueName {
+				continue
+			}
+			pendingClaimable := t.Status == queue.StatusPending && t.AvailableAt.Compare(now) <= 0
+			expiredClaimable := t.Status == queue.StatusLeased && t.LeaseExpiresAt.Compare(now) <= 0
+			if !pendingClaimable && !expiredClaimable {
+				continue
+			}
+			if candidate == nil || higherPriority(t, candidate) {
+				candidate = t
+			}
 		}
-		pendingClaimable := t.Status == queue.StatusPending && t.AvailableAt.Compare(now) <= 0
-		expiredClaimable := t.Status == queue.StatusLeased && t.LeaseExpiresAt.Compare(now) <= 0
-		if !pendingClaimable && !expiredClaimable {
-			continue
+		if candidate == nil {
+			return nil, queue.ErrNoTasksAvailable
 		}
-		if candidate == nil || higherPriority(t, candidate) {
-			candidate = t
-		}
-	}
-	if candidate == nil {
-		return nil, queue.ErrNoTasksAvailable
-	}
 
-	candidate.Status = queue.StatusLeased
-	candidate.LeaseID = queue.LeaseID(queue.NewID())
-	candidate.LeaseExpiresAt = now.Add(visibilityTimeout)
-	candidate.AttemptCount++
-	candidate.UpdatedAt = now
-	return copyTask(candidate), nil
+		// attempt_count is incremented on every Claim, not just explicit
+		// Nack — so a task that keeps crashing its worker before Nack is
+		// ever called (lease just expires) still reaches max_attempts and
+		// dies here, on the claim that would have been its next attempt.
+		if candidate.AttemptCount >= candidate.MaxAttempts {
+			candidate.Status = queue.StatusDead
+			candidate.LeaseID = ""
+			candidate.LeaseExpiresAt = time.Time{}
+			candidate.UpdatedAt = now
+			delete(s.activeKey, candidate.IdempotencyKey)
+			continue
+		}
+
+		candidate.Status = queue.StatusLeased
+		candidate.LeaseID = queue.LeaseID(queue.NewID())
+		candidate.LeaseExpiresAt = now.Add(visibilityTimeout)
+		candidate.AttemptCount++
+		candidate.UpdatedAt = now
+		return copyTask(candidate), nil
+	}
 }
 
 // higherPriority reports whether a should be preferred over the current

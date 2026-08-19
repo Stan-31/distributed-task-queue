@@ -23,7 +23,8 @@ func main() {
 	concurrency := flag.Int("concurrency", 1, "number of poll loops to run in this process")
 	visibility := flag.Duration("visibility", 30*time.Second, "lease visibility timeout")
 	pollInterval := flag.Duration("poll-interval", 250*time.Millisecond, "base delay between polls when no tasks are available")
-	retryDelay := flag.Duration("retry-delay", time.Second, "delay before a failed task becomes claimable again")
+	retryBaseDelay := flag.Duration("retry-base-delay", time.Second, "starting point for exponential retry backoff after a failed task")
+	retryMaxDelay := flag.Duration("retry-max-delay", 5*time.Minute, "cap on retry backoff delay, however many attempts a task has made")
 	resultsPath := flag.String("results", "", "optional: append the ID of each processed task here, one per line (used by integration tests)")
 	flag.Parse()
 
@@ -81,7 +82,8 @@ func main() {
 		Concurrency:       *concurrency,
 		VisibilityTimeout: *visibility,
 		PollInterval:      *pollInterval,
-		RetryDelay:        *retryDelay,
+		BaseRetryDelay:    *retryBaseDelay,
+		MaxRetryDelay:     *retryMaxDelay,
 	}, logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

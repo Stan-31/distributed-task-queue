@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Stan-31/distributed-task-queue/internal/dlq"
 	"github.com/Stan-31/distributed-task-queue/pkg/queue"
 )
 
@@ -21,7 +22,12 @@ type Config struct {
 	Concurrency       int
 	VisibilityTimeout time.Duration
 	PollInterval      time.Duration
-	RetryDelay        time.Duration
+
+	// BaseRetryDelay/MaxRetryDelay parameterize dlq.Delay's exponential
+	// backoff: attempt 1 backs off by roughly BaseRetryDelay, doubling each
+	// attempt up to MaxRetryDelay, plus jitter.
+	BaseRetryDelay time.Duration
+	MaxRetryDelay  time.Duration
 }
 
 func (c *Config) setDefaults() {
@@ -37,8 +43,11 @@ func (c *Config) setDefaults() {
 	if c.PollInterval <= 0 {
 		c.PollInterval = 250 * time.Millisecond
 	}
-	if c.RetryDelay <= 0 {
-		c.RetryDelay = time.Second
+	if c.BaseRetryDelay <= 0 {
+		c.BaseRetryDelay = time.Second
+	}
+	if c.MaxRetryDelay <= 0 {
+		c.MaxRetryDelay = 5 * time.Minute
 	}
 }
 
@@ -103,7 +112,8 @@ func (w *Worker) process(ctx context.Context, task *queue.Task) {
 	stopHeartbeat()
 
 	if err != nil {
-		if nackErr := w.store.Nack(ctx, task.ID, task.LeaseID, err.Error(), w.cfg.RetryDelay); nackErr != nil {
+		delay := dlq.Delay(task.AttemptCount, w.cfg.BaseRetryDelay, w.cfg.MaxRetryDelay)
+		if nackErr := w.store.Nack(ctx, task.ID, task.LeaseID, err.Error(), delay); nackErr != nil {
 			w.log.Warn("nack failed", "task", task.ID, "error", nackErr)
 		}
 		return

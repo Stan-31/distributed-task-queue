@@ -244,4 +244,107 @@ func RunConformanceTests(t *testing.T, newStore func(t *testing.T) queue.Store) 
 			t.Fatalf("err = %v, want ErrDuplicateIdempotencyKey", err)
 		}
 	})
+
+	t.Run("PoisonPillDiesAfterExhaustingRetriesViaNack", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+		enqueued, err := s.Enqueue(ctx, []byte("payload"), queue.EnqueueOptions{MaxAttempts: 2})
+		if err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		for i := 0; i < 2; i++ {
+			task, err := s.Claim(ctx, "", 5*time.Second)
+			if err != nil {
+				t.Fatalf("Claim attempt %d: %v", i+1, err)
+			}
+			if err := s.Nack(ctx, task.ID, task.LeaseID, "boom", 0); err != nil {
+				t.Fatalf("Nack attempt %d: %v", i+1, err)
+			}
+		}
+		if _, err := s.Claim(ctx, "", 5*time.Second); !errors.Is(err, queue.ErrNoTasksAvailable) {
+			t.Fatalf("claim after exhausting retries err = %v, want ErrNoTasksAvailable", err)
+		}
+		got, err := s.Get(ctx, enqueued.ID)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if got.Status != queue.StatusDead {
+			t.Fatalf("status = %v, want %v", got.Status, queue.StatusDead)
+		}
+		if got.AttemptCount != 2 {
+			t.Fatalf("AttemptCount = %d, want 2 (dying must not consume an extra attempt)", got.AttemptCount)
+		}
+	})
+
+	t.Run("PoisonPillDiesAfterExhaustingRetriesViaRepeatedExpiry", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+		const visibility = 40 * time.Millisecond
+		enqueued, err := s.Enqueue(ctx, []byte("payload"), queue.EnqueueOptions{MaxAttempts: 2})
+		if err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		// Never Ack or Nack — simulates a worker that crashes mid-handler
+		// every single time. attempt_count still climbs on each Claim, so
+		// this must reach 'dead' with no explicit Nack ever happening.
+		for i := 0; i < 2; i++ {
+			if _, err := s.Claim(ctx, "", visibility); err != nil {
+				t.Fatalf("Claim attempt %d: %v", i+1, err)
+			}
+			time.Sleep(visibility + 40*time.Millisecond)
+		}
+		if _, err := s.Claim(ctx, "", visibility); !errors.Is(err, queue.ErrNoTasksAvailable) {
+			t.Fatalf("claim after exhausting retries err = %v, want ErrNoTasksAvailable", err)
+		}
+		got, err := s.Get(ctx, enqueued.ID)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if got.Status != queue.StatusDead {
+			t.Fatalf("status = %v, want %v (never explicitly Nacked, must still die from repeated crash/expiry alone)", got.Status, queue.StatusDead)
+		}
+	})
+
+	t.Run("ClaimSkipsExhaustedTaskAndDeliversNextOne", func(t *testing.T) {
+		s := newStore(t)
+		ctx := context.Background()
+		poison, err := s.Enqueue(ctx, []byte("poison"), queue.EnqueueOptions{Priority: 10, MaxAttempts: 1})
+		if err != nil {
+			t.Fatalf("Enqueue poison: %v", err)
+		}
+		good, err := s.Enqueue(ctx, []byte("good"), queue.EnqueueOptions{Priority: 1})
+		if err != nil {
+			t.Fatalf("Enqueue good: %v", err)
+		}
+
+		task, err := s.Claim(ctx, "", 5*time.Second)
+		if err != nil {
+			t.Fatalf("Claim poison: %v", err)
+		}
+		if task.ID != poison.ID {
+			t.Fatalf("claimed %v first, want the higher-priority poison task %v", task.ID, poison.ID)
+		}
+		if err := s.Nack(ctx, task.ID, task.LeaseID, "boom", 0); err != nil {
+			t.Fatalf("Nack: %v", err)
+		}
+
+		// The poison task is still nominally the higher-priority candidate,
+		// but it's exhausted — Claim must kill it and fall through to the
+		// good one in this same call, not just report no tasks available.
+		next, err := s.Claim(ctx, "", 5*time.Second)
+		if err != nil {
+			t.Fatalf("Claim after poison exhausted: %v", err)
+		}
+		if next.ID != good.ID {
+			t.Fatalf("claimed %v, want the good task %v (poison task should have been skipped, not blocked the queue)", next.ID, good.ID)
+		}
+
+		dead, err := s.Get(ctx, poison.ID)
+		if err != nil {
+			t.Fatalf("Get poison: %v", err)
+		}
+		if dead.Status != queue.StatusDead {
+			t.Fatalf("poison task status = %v, want %v", dead.Status, queue.StatusDead)
+		}
+	})
 }
